@@ -1,5 +1,6 @@
 """Tests for the TypeDB adapter. Tests marked ``typedb`` need a TypeDB 3.12+ server."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -48,58 +49,57 @@ def test_handle_registered():
     assert HANDLE_MAP["typedb"].endswith("TypeDBDatabase")
 
 
+CONNECTION_STRING_VECTORS = INPUT_DIR / "typedb" / "connection-string-vectors.json"
+
+
 @pytest.mark.parametrize(
-    "handle,address,user,password,database,tls,connection_name",
+    "vector",
+    json.loads(CONNECTION_STRING_VECTORS.read_text())["vectors"],
+    ids=lambda v: v["name"],
+)
+def test_connection_string_conformance(vector):
+    """Handles parse as typedb-driver parses connection strings (vectors copied from its tool/test)."""
+    from linkml_store.api.stores.typedb.connection_string import (
+        DEFAULT_PORT,
+        ConnectionStringError,
+        parse_connection_string,
+    )
+
+    expect = vector.get("expect")
+    if expect is None:
+        with pytest.raises(ConnectionStringError):
+            parse_connection_string(vector["connection_string"])
+        return
+    parsed = parse_connection_string(vector["connection_string"])
+    port = str(DEFAULT_PORT)
+    if "direct" in expect:
+        addresses = [a.replace("{port}", port) for a in expect["direct"]]
+    else:
+        addresses = {k.replace("{port}", port): v.replace("{port}", port) for k, v in expect["translated"].items()}
+    assert (parsed.username, parsed.password, parsed.tls, parsed.addresses) == (
+        expect["username"],
+        expect["password"],
+        expect["tls"],
+        addresses,
+    )
+
+
+@pytest.mark.parametrize(
+    "handle,database,name",
     [
-        # local, gRPC-style port
-        ("typedb://localhost:1729/nmdc", "localhost:1729", "admin", "password", "nmdc", False, None),
-        ("typedb://u:p@example.org:1730/db", "example.org:1730", "u", "p", "db", True, None),
-        ("typedb://localhost/db", "localhost:1729", "admin", "password", "db", False, None),
-        ("localhost:1729/db", "localhost:1729", "admin", "password", "db", False, None),
-        # Studio / Cloud form: the address has its own scheme; "?name=" is a display name
-        (
-            "typedb://admin:pw@https://x.cluster.typedb.com:80/?name=engineers-dev",
-            "x.cluster.typedb.com:80",
-            "admin",
-            "pw",
-            "linkml",
-            True,
-            "engineers-dev",
-        ),
-        (
-            "typedb://admin:pw@https://x.cluster.typedb.com:80/nmdc?name=engineers-dev",
-            "x.cluster.typedb.com:80",
-            "admin",
-            "pw",
-            "nmdc",
-            True,
-            "engineers-dev",
-        ),
-        # http:// in the address turns TLS off; percent-encoded credentials are decoded
-        (
-            "typedb://admin:p%40ss@http://host:8000/db",
-            "host:8000",
-            "admin",
-            "p@ss",
-            "db",
-            False,
-            None,
-        ),
-        # explicit override wins over the scheme
-        ("typedb://a:b@https://host:8000/db?tls=false", "host:8000", "a", "b", "db", False, None),
+        ("typedb://admin:password@http://localhost:1729/nmdc", "nmdc", None),
+        ("typedb://admin:pw@https://x.cluster.typedb.com:80/?name=engineers-dev", "linkml", "engineers-dev"),
+        ("typedb://admin:pw@https://x.cluster.typedb.com:80/nmdc?name=engineers-dev", "nmdc", "engineers-dev"),
+        ("typedb://admin:pw@https://x.cluster.typedb.com:80", "linkml", None),
     ],
 )
-def test_handle_parsing(handle, address, user, password, database, tls, connection_name):
-    """Handles parse into address, credentials, database, TLS and connection name."""
+def test_handle_database_and_name(handle, database, name):
+    """The path segment names the database, as in Studio; it defaults to ``linkml``."""
     from linkml_store.api.stores.typedb.typedb_database import TypeDBDatabase
 
-    parsed = TypeDBDatabase(handle=handle)._parse_handle()
-    assert parsed.address == address
-    assert parsed.user == user
-    assert parsed.password == password
-    assert parsed.database == database
-    assert parsed.tls is tls
-    assert parsed.connection_name == connection_name
+    db = TypeDBDatabase(handle=handle)
+    assert db._db_name == database
+    assert db._parse_handle().name == name
 
 
 def test_handle_repr_redacts_password():
@@ -111,13 +111,14 @@ def test_handle_repr_redacts_password():
     assert parsed.password == "s3cr3t"
 
 
-def test_multi_node_address_rejected():
-    """A comma-separated cluster address is refused rather than silently mangled."""
+def test_multi_node_addresses_reach_the_driver():
+    """Several addresses go to ``TypeDB.driver`` as a list, translated ones as a mapping."""
     from linkml_store.api.stores.typedb.typedb_database import TypeDBDatabase
 
-    db = TypeDBDatabase(handle="typedb://a:b@https://n1:8000,https://n2:8000/db")
-    with pytest.raises(NotImplementedError, match="Multi-node"):
-        db._parse_handle()
+    parsed = TypeDBDatabase(handle="typedb://a:b@https://n1:1729,https://n2:1729/db")._parse_handle()
+    assert parsed.driver_addresses == ["n1:1729", "n2:1729"]
+    parsed = TypeDBDatabase(handle="typedb://a:b@https://ext:1729;https://int:1729/db")._parse_handle()
+    assert parsed.driver_addresses == {"ext:1729": "int:1729"}
 
 
 @pytest.mark.parametrize(
@@ -316,7 +317,7 @@ def offline_collection(schema_view):
     """A collection bound to the mini schema, with no server connection."""
     from linkml_store.api.stores.typedb.typedb_database import TypeDBDatabase
 
-    db = TypeDBDatabase(handle="typedb://localhost:1729/test")
+    db = TypeDBDatabase(handle="typedb://admin:password@http://localhost:1729/test")
     db.set_schema_view(schema_view)
     return db.create_collection("Study", alias="Study")
 
@@ -511,7 +512,7 @@ def typedb_db():
     from typedb.driver import TransactionType
 
     client = Client()
-    db = client.attach_database("typedb://localhost:1729/test_linkml_store", alias="test_typedb")
+    db = client.attach_database("typedb://admin:password@http://localhost:1729/test_linkml_store", alias="test_typedb")
     db.set_schema_view(str(SCHEMA))
     try:
         db.driver.databases.all()

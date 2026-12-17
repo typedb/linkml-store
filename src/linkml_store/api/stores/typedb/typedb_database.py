@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterator, Optional
-from urllib.parse import parse_qs, unquote
 
 from linkml_store.api import Database
 from linkml_store.api.queries import Query, QueryResult
+from linkml_store.api.stores.typedb.connection_string import ConnectionString, parse_connection_string
 from linkml_store.api.stores.typedb.typedb_collection import TypeDBCollection
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -17,31 +16,8 @@ if TYPE_CHECKING:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_HANDLE = "typedb://localhost:1729/linkml"
-DEFAULT_USER = "admin"
-DEFAULT_PASSWORD = "password"
-DEFAULT_PORT = 1729
+DEFAULT_HANDLE = "typedb://admin:password@http://localhost:1729/linkml"
 DEFAULT_DATABASE = "linkml"
-
-
-@dataclass(frozen=True)
-class TypeDBHandle:
-    """The parts of a parsed ``typedb://`` handle."""
-
-    address: str
-    user: str
-    password: str
-    database: str
-    tls: bool
-    connection_name: Optional[str] = None
-
-    def __repr__(self) -> str:
-        """Redact the password."""
-        return (
-            f"TypeDBHandle(address={self.address!r}, user={self.user!r}, "
-            f"password='***', database={self.database!r}, tls={self.tls!r}, "
-            f"connection_name={self.connection_name!r})"
-        )
 
 
 class TypeDBDatabase(Database):
@@ -54,73 +30,15 @@ class TypeDBDatabase(Database):
     _active_tx: Optional["Transaction"] = None
 
     def __init__(self, handle: Optional[str] = None, **kwargs):
-        if handle is None:
-            handle = DEFAULT_HANDLE
-        if not handle.startswith("typedb://"):
-            handle = f"typedb://{handle}"
-        super().__init__(handle=handle, **kwargs)
+        super().__init__(handle=handle or DEFAULT_HANDLE, **kwargs)
 
-    def _parse_handle(self) -> "TypeDBHandle":
-        """Parse a Studio-style handle: ``typedb://user:pass@[scheme://]host:port[/db][?name=..&tls=..]``."""
-        rest = self.handle
-        for prefix in ("typedb://", "typedb+cloud://", "typedb:"):
-            if rest.startswith(prefix):
-                rest = rest[len(prefix) :].lstrip("/")
-                break
-
-        rest, _, query_text = rest.partition("?")
-        query = parse_qs(query_text)
-
-        # Split on the last '@': passwords may contain '@', ':' or '/'.
-        userinfo, sep, hostpath = rest.rpartition("@")
-        if not sep:
-            userinfo, hostpath = "", rest
-        user, _, password = userinfo.partition(":")
-        user = unquote(user) if user else DEFAULT_USER
-        password = unquote(password) if password else DEFAULT_PASSWORD
-
-        # Cloud addresses include an http(s) scheme, which decides TLS.
-        scheme_tls = None
-        for scheme, enabled in (("https://", True), ("http://", False)):
-            if hostpath.startswith(scheme):
-                hostpath = hostpath[len(scheme) :]
-                scheme_tls = enabled
-                break
-
-        if "," in hostpath.partition("/")[0]:
-            raise NotImplementedError(
-                "Multi-node TypeDB addresses (comma-separated, optionally as "
-                "'external;internal' pairs) are not supported by this adapter yet; "
-                "pass a single address."
-            )
-
-        host_port, _, path = hostpath.partition("/")
-        host, _, port_text = host_port.rpartition(":")
-        if not host:
-            host, port_text = host_port, ""
-        host = host or "localhost"
-        port = int(port_text) if port_text.isdigit() else DEFAULT_PORT
-
-        connection_name = query.get("name", [""])[0] or None
-        db_name = path.strip("/") or DEFAULT_DATABASE
-
-        is_loopback = host in ("localhost", "127.0.0.1", "::1")
-        tls = scheme_tls if scheme_tls is not None else not is_loopback
-        if "tls" in query:
-            tls = query["tls"][0].lower() not in ("false", "0", "no")
-
-        return TypeDBHandle(
-            address=f"{host}:{port}",
-            user=user,
-            password=password,
-            database=db_name,
-            tls=tls,
-            connection_name=connection_name,
-        )
+    def _parse_handle(self) -> ConnectionString:
+        """Parse the handle, a TypeDB connection string as Studio writes it."""
+        return parse_connection_string(self.handle)
 
     @property
     def _db_name(self) -> str:
-        return self._parse_handle().database
+        return self._parse_handle().database or DEFAULT_DATABASE
 
     @property
     def driver(self) -> "Driver":
@@ -135,14 +53,10 @@ class TypeDBDatabase(Database):
                 ) from e
             parsed = self._parse_handle()
             tls = DriverTlsConfig.enabled_with_native_root_ca() if parsed.tls else DriverTlsConfig.disabled()
-            logger.info(
-                "Connecting to TypeDB at %s as %s (tls=%s, database=%s)",
-                parsed.address,
-                parsed.user,
-                parsed.tls,
-                parsed.database,
+            logger.info("Connecting to TypeDB at %s as %s (tls=%s)", parsed.addresses, parsed.username, parsed.tls)
+            self._driver = TypeDB.driver(
+                parsed.driver_addresses, Credentials(parsed.username, parsed.password), DriverOptions(tls)
             )
-            self._driver = TypeDB.driver(parsed.address, Credentials(parsed.user, parsed.password), DriverOptions(tls))
         return self._driver
 
     def transaction(self, transaction_type=None):
