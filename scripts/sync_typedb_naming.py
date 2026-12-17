@@ -8,7 +8,8 @@ import argparse
 import sys
 from pathlib import Path
 
-VENDORED = Path(__file__).resolve().parent.parent / "src" / "linkml_store" / "api" / "stores" / "typedb" / "naming.py"
+ROOT = Path(__file__).resolve().parent.parent
+VENDORED = ROOT / "src" / "linkml_store" / "api" / "stores" / "typedb" / "naming.py"
 
 MARKER = "# >>> BEGIN VENDORED CONTENT >>>"
 
@@ -53,12 +54,12 @@ def main() -> int:
     current = vendored_body()
 
     if current == upstream:
-        print(f"up to date: {VENDORED.relative_to(Path.cwd())}")
+        print(f"up to date: {VENDORED.relative_to(ROOT)}")
         return 0
 
     if args.check:
         print(
-            f"STALE: {VENDORED.relative_to(Path.cwd())} differs from "
+            f"STALE: {VENDORED.relative_to(ROOT)} differs from "
             "linkml.generators.typedb.naming.\nRun: just sync-typedb-naming",
             file=sys.stderr,
         )
@@ -66,7 +67,7 @@ def main() -> int:
 
     VENDORED.write_text(HEADER + upstream)
     verb = "created" if not current else "updated"
-    print(f"{verb}: {VENDORED.relative_to(Path.cwd())}")
+    print(f"{verb}: {VENDORED.relative_to(ROOT)}")
     return 0
 
 
